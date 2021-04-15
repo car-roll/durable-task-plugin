@@ -10,7 +10,7 @@ IMG_NAME="durable-task-binary-generator"
 BIN_NAME="durable_task_monitor"
 docker build --build-arg PLUGIN_VER=${VER} -t ${IMG_NAME}:${VER} .
 docker run -i --rm \
-    --mount type=bind,src=${SRC},dst=/org/jenkinsci/plugins/durabletask \
+    --mount type=bind,src=${SRC},dst=/durabletask \
     ${IMG_NAME}:${VER}
 docker rmi ${IMG_NAME}:${VER}
 mkdir -p ${DST}

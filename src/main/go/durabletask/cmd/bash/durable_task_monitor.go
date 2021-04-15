@@ -27,59 +27,24 @@ package main
 import (
 	"flag"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
 	"os/exec"
 	"os/signal"
-	"strconv"
-	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
+	"jenkinsci.org/plugins/durabletask/common"
 )
-
-var mainLogger *log.Logger
-var hbLogger *log.Logger
-var launchLogger *log.Logger
-var scriptLogger *log.Logger
-
-func checkIfErr(process string, err error) bool {
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v: %v\n", strings.ToUpper(process), err.Error())
-		return true
-	}
-	return false
-}
-
-func checkScriptErr(err error) bool {
-	return loggerIfErr(scriptLogger, err)
-}
-
-func loggerIfErr(logger *log.Logger, err error) bool {
-	if err != nil {
-		logger.Println(err.Error())
-		return true
-	}
-	return false
-}
-
-// Catch termination signals to allow for a graceful exit (i.e. no zombies)
-// Only for this process, does not catch any signals to the launched script.
-func signalCatcher(sigChan chan os.Signal) {
-	for sig := range sigChan {
-		mainLogger.Printf("(sig catcher) caught: %v\n", sig)
-	}
-}
 
 // Launches the script in a new session and waits for its completion.
 func launcher(wg *sync.WaitGroup, exitChan chan bool, cookieName string, cookieVal string,
-	interpreter string, scriptPath string, resultPath string, outputPath string) {
+	interpreter string, scriptPath string, resultPath string, outputPath string,
+	launchLogger *log.Logger, scriptLogger *log.Logger) {
 
 	defer wg.Done()
-	defer signalFinished(exitChan)
+	defer common.SignalFinished(exitChan)
 
 	var scriptCmd *exec.Cmd
 	if interpreter != "" {
@@ -94,8 +59,8 @@ func launcher(wg *sync.WaitGroup, exitChan chan bool, cookieName string, cookieV
 	if outputPath != "" {
 		// capturing output
 		outputFile, err := os.Create(outputPath)
-		if checkScriptErr(err) {
-			exitLauncher(-2, resultPath)
+		if common.CheckIfErr(scriptLogger, err) {
+			common.ExitLauncher(-2, resultPath, scriptLogger)
 			return
 		}
 		defer outputFile.Close()
@@ -111,67 +76,18 @@ func launcher(wg *sync.WaitGroup, exitChan chan bool, cookieName string, cookieV
 		launchLogger.Printf("args %v: %v\n", i, scriptCmd.Args[i])
 	}
 	err := scriptCmd.Start()
-	if checkScriptErr(err) {
-		exitLauncher(-2, resultPath)
+	if common.CheckIfErr(scriptLogger, err) {
+		common.ExitLauncher(-2, resultPath, scriptLogger)
 		return
 	}
 	pid := scriptCmd.Process.Pid
 	launchLogger.Printf("launched %v\n", pid)
 	err = scriptCmd.Wait()
-	checkScriptErr(err)
+	common.CheckIfErr(scriptLogger, err)
 	resultVal := scriptCmd.ProcessState.ExitCode()
 	launchLogger.Printf("script exit code: %v\n", resultVal)
 
-	exitLauncher(resultVal, resultPath)
-}
-
-func signalFinished(exitChan chan bool) {
-	exitChan <- true
-}
-
-func exitLauncher(exitCode int, resultPath string) {
-	resultFile, err := os.Create(resultPath)
-	if checkScriptErr(err) {
-		return
-	}
-	defer resultFile.Close()
-	_, err = resultFile.WriteString(strconv.Itoa(exitCode))
-	checkScriptErr(err)
-	err = resultFile.Close()
-	checkScriptErr(err)
-	launchLogger.Println("done")
-}
-
-// Touches log file while launched script is still active
-func heartbeat(wg *sync.WaitGroup, exitChan chan bool,
-	controlDir string, resultPath string, logPath string) {
-
-	defer wg.Done()
-
-	_, err := os.Stat(controlDir)
-	if os.IsNotExist(err) {
-		hbLogger.Printf("%v\n", err.Error())
-		return
-	}
-	_, err = os.Stat(resultPath)
-	if !os.IsNotExist(err) {
-		hbLogger.Printf("Result file already exists, stopping heartbeat.\n%v\n", resultPath)
-		return
-	}
-
-	for {
-		select {
-		case <-exitChan:
-			hbLogger.Println("received script finished, exiting")
-			return
-		default:
-			// heartbeat
-			hbLogger.Println("touch log")
-			err = os.Chtimes(logPath, time.Now(), time.Now())
-			loggerIfErr(hbLogger, err)
-			time.Sleep(time.Second * 3)
-		}
-	}
+	common.ExitLauncher(resultVal, resultPath, scriptLogger)
 }
 
 // Launches a script in a new session and monitors its running status. This program should
@@ -208,30 +124,11 @@ func main() {
 	flag.Visit(func(f *flag.Flag) {
 		defined[f.Name] = f.Value.String()
 	})
-	var missing []string
-	for _, reqFlag := range required {
-		if _, exists := defined[reqFlag]; !exists {
-			missing = append(missing, reqFlag)
-		}
-	}
-	if len(missing) > 0 {
-		fmt.Println("The following required flags are missing:")
-		for _, missingFlag := range missing {
-			fmt.Printf("-%v\n", missingFlag)
-		}
-		return
-	}
+	common.ValidateFlags(defined, required)
 
 	// Double launch to free from parent process. Using a flag because it is possible for parent PID = 1 (i.e. Docker with no init process)
 	if daemon {
-		rebuiltArgs := make([]string, len(os.Args[1:]))
-		argIndex := 0
-		for argKey, argValue := range defined {
-			if argKey != daemonFlag {
-				rebuiltArgs[argIndex] = fmt.Sprintf("-%v=%v", argKey, argValue)
-				argIndex++
-			}
-		}
+		rebuiltArgs := common.RebuildArgs(defined, daemonFlag)
 		doubleLaunchCmd := exec.Command(os.Args[0], rebuiltArgs...)
 		doubleLaunchCmd.Stdout = nil
 		doubleLaunchCmd.Stderr = nil
@@ -245,22 +142,12 @@ func main() {
 
 	// Prepare logging
 	logFile, logErr := os.Create(logPath)
-	if checkIfErr("launcher", logErr) {
+	if logErr != nil {
+		fmt.Fprintf(os.Stderr, "LAUNCHER: %v\n", logErr.Error())
 		return
 	}
 	defer logFile.Close()
-	mainLogOut := ioutil.Discard
-	hbLogOut := ioutil.Discard
-	launchLogOut := ioutil.Discard
-	if debug {
-		mainLogOut = logFile
-		hbLogOut = logFile
-		launchLogOut = logFile
-	}
-	mainLogger = log.New(mainLogOut, "MAIN ", log.Lmicroseconds|log.Lshortfile)
-	hbLogger = log.New(hbLogOut, "HEARBEAT ", log.Lmicroseconds|log.Lshortfile)
-	launchLogger = log.New(launchLogOut, "LAUNCHER ", log.Lmicroseconds|log.Lshortfile)
-	scriptLogger = log.New(logFile, "", log.Lmicroseconds|log.Lshortfile)
+	mainLogger, hbLogger, launchLogger, scriptLogger := common.PrepareLogging(logFile, debug)
 
 	for key, val := range defined {
 		mainLogger.Printf("%v: %v", key, val)
@@ -270,13 +157,13 @@ func main() {
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, unix.SIGINT, unix.SIGTERM, unix.SIGHUP)
-	go signalCatcher(sigChan)
+	go common.SignalCatcher(sigChan, mainLogger)
 
 	exitChan := make(chan bool)
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go launcher(&wg, exitChan, cookieName, cookieVal, interpreter, scriptPath, resultPath, outputPath)
-	go heartbeat(&wg, exitChan, controlDir, resultPath, logPath)
+	go launcher(&wg, exitChan, cookieName, cookieVal, interpreter, scriptPath, resultPath, outputPath, launchLogger, scriptLogger)
+	go common.Heartbeat(&wg, exitChan, controlDir, resultPath, logPath, hbLogger)
 	wg.Wait()
 	signal.Stop(sigChan)
 	close(sigChan)
